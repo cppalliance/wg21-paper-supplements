@@ -8,6 +8,7 @@ Additional supplementary documents and files for reference by published WG21 pap
 |---|---|---|---|
 | P4003R4 (and P4172R2) | A Minimal Coroutine Execution Model (and `counting_scope` sketch from ContextAwaitable for Coroutine-Native Byte-Oriented I/O) | [`p4003r4-context-awaitables.cpp`](2026-12-december/p4003r4-context-awaitables.cpp) | Standalone C++20 (optional C++23 with `NVIDIA/stdexec`) |
 | P4014R3 | The Sender Sub-Language For Beginners | [`p4014r3-sender-sub-language.cpp`](2026-12-december/p4014r3-sender-sub-language.cpp) | C++23 with `NVIDIA/stdexec` (`main`, commit `208476fc` or later); CC0 1.0 Universal |
+| P4045R0 | Fourteen Languages, One Task Shape: Evaluating C++26 `std::execution::task` | [`p4045r0-async-design-comparison.cpp`](2026-12-december/p4045r0-async-design-comparison.cpp) | C++23 with `NVIDIA/stdexec` (optional Boost.Capy) |
 | P4089R2 | On the Diversity of Task Types: Why One `task` is Not Enough | [`p4089r2-task-diversity.cpp`](2026-12-december/p4089r2-task-diversity.cpp) | Standalone C++20 |
 | P4286R0 | Why Coroutine Executors Have No Error Channel: From P2464R0 to C++26 | [`p4286r0-infallible-scheduling.cpp`](2026-12-december/p4286r0-infallible-scheduling.cpp) | Standalone C++20 |
 | P4513R0 | One Continuation Handle at the Reactor Boundary | [`p4513r0-reactor-continuations.cpp`](2026-12-december/p4513r0-reactor-continuations.cpp) | Linux C++23 with `liburing`, `NVIDIA/stdexec` (commit `307b83c5`), Boost.Capy, and Boost.Corosio |

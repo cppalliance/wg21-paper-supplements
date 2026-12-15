@@ -1,12 +1,19 @@
 // P4286R0 Verification Suite
 //
 // Compiles and executes every C++ code block in P4286R0, verifying:
-//   - Section 2: off-strand RAII destructor unwinding when rescheduling fails
-//   - Section 4: 3-channel worker_loop::sender failing C++26 infallible-scheduler
-//     on both set_error_t and environment-independent set_stopped_t, inline
-//     set_error thread hop, post-acceptance queue drain, and queue-pinned stop
-//   - Section 5: work_node layout, Executor concept satisfaction, dispatch
-//     symmetric transfer, post strong-exception guarantee, and RAII teardown
+//   - Section 2: off-strand execution of both sequential if (ec) handlers and
+//     ~strand_guard() when rescheduling refusal delivers std::error_code on a
+//     fallback worker thread, versus race-free execution on the strand and safe
+//     fallback resumption for frame-local state with thread-safe handles
+//   - Section 4: 3-channel worker_loop::sender with stack-resident
+//     set_error_t(std::error_code) classified as a fallible scheduler in C++26,
+//     inline set_error caller-thread execution, post-acceptance queue drain,
+//     and FIFO stop ordering
+//   - Section 5: work_node layout, Executor concept satisfaction, noexcept
+//     intrusive home-loop post, synchronous throwing bridge refusal leaving
+//     work_item unmoved, on-context symmetric-transfer dispatch, context
+//     shutdown destroy, and hybrid awaited offload to bounded_compute_pool
+//     returning std::error_code onto the home strand
 //
 // Build (standalone C++20):
 //   cl /std:c++20 /EHsc /W4 p4286r0-infallible-scheduling.cpp
@@ -16,6 +23,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <atomic>
 #include <cassert>
 #include <concepts>
 #include <condition_variable>
@@ -25,12 +33,13 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
 
 // ============================================================================
-// Section 2: The Warning Six Days Later (strand_guard off-strand unwind)
+// Section 2: Fallback Error Delivery Races Thread-Confined Code After co_await
 // ============================================================================
 
 namespace sec_2 {
@@ -42,6 +51,15 @@ inline int& active_tid() noexcept {
 
 inline int current_tid() noexcept {
     return active_tid();
+}
+
+inline std::size_t& recorded_bytes() noexcept {
+    static std::size_t total = 0;
+    return total;
+}
+
+inline void use_bytes(std::size_t n) noexcept {
+    recorded_bytes() += n;
 }
 
 struct task {
@@ -68,9 +86,15 @@ struct task {
     }
 };
 
+struct read_result {
+    std::error_code ec{};
+    std::size_t n = 0;
+};
+
 struct socket {
     std::coroutine_handle<> parked{};
-    std::exception_ptr sched_err{};
+    std::error_code completion_ec{};
+    std::size_t completion_bytes = 0;
 
     struct read_awaiter {
         socket* s;
@@ -78,9 +102,8 @@ struct socket {
         void await_suspend(std::coroutine_handle<> h) noexcept {
             s->parked = h;
         }
-        void await_resume() {
-            if (s->sched_err)
-                std::rethrow_exception(s->sched_err);
+        read_result await_resume() const noexcept {
+            return {s->completion_ec, s->completion_bytes};
         }
     };
 
@@ -88,63 +111,134 @@ struct socket {
 };
 
 // Verbatim code block from Section 2 of P4286R0:
-struct strand_guard {
-    int expected_tid;
-    int* destroyed_tid;
-    ~strand_guard() { *destroyed_tid = current_tid(); } // requires strand thread
+struct session_state {
+    int last_error_tid = 0; // strand-serialized member
 };
 
-task handle_session(socket& sock, int strand_tid, int* destroyed_tid) {
-    strand_guard guard{strand_tid, destroyed_tid};
-    co_await sock.async_read(); // suspends on strand; I/O completes on worker
-    // rescheduling error delivered on worker unwinds ~strand_guard() off-strand
+struct strand_guard {
+    int* destroyed_tid;
+    ~strand_guard() { *destroyed_tid = current_tid(); } // expects strand
+};
+
+task handle_session(socket& sock, session_state& state, int* destroyed_tid) {
+    strand_guard guard{destroyed_tid};
+    auto [ec, n] = co_await sock.async_read(); // suspends on strand
+    if (ec) {
+        state.last_error_tid = current_tid();  // runs off-strand on fallback
+        co_return;                             // unwinds guard off-strand
+    }
+    use_bytes(n);
+}
+
+// Frame-local state + thread-safe handle guard: safe on fallback thread
+struct fd_guard {
+    std::atomic<int>* closed_count;
+    ~fd_guard() {
+        if (closed_count)
+            closed_count->fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+task handle_frame_local(socket& sock, std::atomic<int>* closed_count) {
+    fd_guard fd{closed_count};
+    int local_status = 0;
+    auto [ec, n] = co_await sock.async_read();
+    if (ec) {
+        local_status = ec.value();
+        (void)local_status;
+        co_return;
+    }
+    use_bytes(n);
 }
 
 void verify() {
     constexpr int strand_tid = 1;
     constexpr int worker_tid = 2;
 
-    // Case A: infallible reschedule resumes on strand_tid -> ~strand_guard() safe
+    // Case A: infallible reschedule resumes success on strand_tid
     {
+        recorded_bytes() = 0;
+        session_state state{};
         int destroyed_tid = 0;
         socket sock;
         active_tid() = strand_tid;
-        task t = handle_session(sock, strand_tid, &destroyed_tid);
+        task t = handle_session(sock, state, &destroyed_tid);
         t.h.resume();
         assert(destroyed_tid == 0);
 
-        // Reschedule succeeds back onto strand_tid before resuming:
+        sock.completion_bytes = 64;
         active_tid() = strand_tid;
         sock.parked.resume();
+        assert(recorded_bytes() == 64);
+        assert(state.last_error_tid == 0);
         assert(destroyed_tid == strand_tid);
         assert(!t.h.promise().ep);
     }
 
-    // Case B: fallible reschedule ([exec.affine.on] p5 in P3552R3) fails on
-    // worker_tid and delivers set_error inline -> ~strand_guard() runs off-strand
+    // Case B: I/O error delivered after rescheduling onto strand_tid -> safe
     {
+        session_state state{};
         int destroyed_tid = 0;
         socket sock;
         active_tid() = strand_tid;
-        task t = handle_session(sock, strand_tid, &destroyed_tid);
+        task t = handle_session(sock, state, &destroyed_tid);
+        t.h.resume();
+
+        sock.completion_ec = std::make_error_code(std::errc::connection_reset);
+        active_tid() = strand_tid;
+        sock.parked.resume();
+        assert(state.last_error_tid == strand_tid);
+        assert(destroyed_tid == strand_tid);
+    }
+
+    // Case C: rescheduling onto strand_tid fails on worker_tid and delivers
+    // std::error_code directly on worker_tid -> both if (ec) and ~strand_guard()
+    // execute off-strand
+    {
+        session_state state{};
+        int destroyed_tid = 0;
+        socket sock;
+        active_tid() = strand_tid;
+        task t = handle_session(sock, state, &destroyed_tid);
         t.h.resume();
         assert(destroyed_tid == 0);
 
         active_tid() = worker_tid;
-        sock.sched_err = std::make_exception_ptr(
-            std::runtime_error("schedule failed"));
+        sock.completion_ec =
+            std::make_error_code(std::errc::operation_canceled);
         sock.parked.resume();
 
+        assert(state.last_error_tid == worker_tid);
+        assert(state.last_error_tid != strand_tid);
         assert(destroyed_tid == worker_tid);
         assert(destroyed_tid != strand_tid);
-        assert(static_cast<bool>(t.h.promise().ep));
+        assert(!t.h.promise().ep);
+    }
+
+    // Case D: frame-local state + thread-safe handle guard resumes safely on
+    // fallback worker_tid and closes its FD cleanly
+    {
+        std::atomic<int> closed_count{0};
+        socket sock;
+        active_tid() = strand_tid;
+        task t = handle_frame_local(sock, &closed_count);
+        t.h.resume();
+        assert(closed_count.load() == 0);
+
+        active_tid() = worker_tid;
+        sock.completion_ec =
+            std::make_error_code(std::errc::operation_canceled);
+        sock.parked.resume();
+
+        assert(closed_count.load() == 1);
+        assert(!t.h.promise().ep);
     }
 }
 
 } // namespace sec_2
 
 // ============================================================================
-// Section 4: Why a Three-Channel Event-Loop Scheduler Fails C++26 Tasks
+// Section 4: Three-Channel Event-Loop Scheduler With std::error_code
 // ============================================================================
 
 namespace sec_4 {
@@ -311,9 +405,9 @@ struct worker_loop {
         template<class Self, class... Env>
         static consteval auto get_completion_signatures() noexcept {
             return execution::completion_signatures<
-                set_value_t(),                   // now running on the loop
-                set_error_t(std::exception_ptr), // loop refused submission
-                set_stopped_t()>{};              // stop requested before pop
+                set_value_t(),                // now running on the loop
+                set_error_t(std::error_code), // loop refused submission
+                set_stopped_t()>{};           // stop requested before pop
         }
         template<class Tag>
         auto query(get_completion_scheduler_t<Tag>) const noexcept {
@@ -335,8 +429,8 @@ struct worker_loop {
         operation(operation&&) = delete;
         void start() & noexcept {
             if (!ctx_->push_back(this))
-                set_error(std::move(rcvr_), std::make_exception_ptr(
-                    std::runtime_error("schedule: loop finished")));
+                set_error(std::move(rcvr_),
+                    std::make_error_code(std::errc::operation_canceled));
         }
         void execute() noexcept override {
             if (get_stop_token(get_env(rcvr_)).stop_requested())
@@ -456,6 +550,7 @@ struct probe_rcvr {
     std::condition_variable* cv = nullptr;
     bool* done = nullptr;
     int* channel = nullptr; // 1 = value, 2 = error, 3 = stopped
+    std::error_code* out_ec = nullptr;
     std::thread::id* ran_tid = nullptr;
     int* seq_counter = nullptr;
     int* my_seq = nullptr;
@@ -477,7 +572,11 @@ struct probe_rcvr {
     }
 
     void set_value() noexcept { finish_with(1); }
-    void set_error(std::exception_ptr) noexcept { finish_with(2); }
+    void set_error(std::error_code ec) noexcept {
+        if (out_ec)
+            *out_ec = ec;
+        finish_with(2);
+    }
     void set_stopped() noexcept { finish_with(3); }
 };
 
@@ -500,7 +599,7 @@ void verify() {
             worker_loop::scheduler>);
     }
 
-    // Finding 3 & 5: Accepted items drain infallibly; pre-cancelled start() still
+    // Finding 3 & 4: Accepted items drain infallibly; pre-cancelled start() still
     // enqueues behind earlier items in the queue (head-of-line pinning)
     {
         worker_loop loop;
@@ -544,7 +643,8 @@ void verify() {
             probe_rcvr{
                 stop_env{flag_stop_token{&stop_flag}},
                 &done_m, &done_cv, &cancel_done,
-                &cancel_channel, &cancel_tid, &seq_counter, &cancel_seq});
+                &cancel_channel, nullptr, &cancel_tid,
+                &seq_counter, &cancel_seq});
         op.start();
 
         // Still pinned behind blocker while blocker is parked:
@@ -569,20 +669,22 @@ void verify() {
         assert(cancel_tid != main_tid);
     }
 
-    // Finding 2 & 4: After finish(), start() refuses synchronously and runs
-    // set_error inline on the caller's thread (main_tid), never reaching worker
+    // Finding 2: After finish(), start() refuses synchronously with allocation-free
+    // std::error_code and runs set_error inline on the caller's thread (main_tid)
     {
         worker_loop loop;
         loop.finish();
 
         int err_channel = 0;
+        std::error_code err_ec{};
         std::thread::id err_tid{};
         auto op = schedule(loop.get_scheduler()).connect(
             probe_rcvr{
                 stop_env{}, nullptr, nullptr, nullptr,
-                &err_channel, &err_tid, nullptr, nullptr});
+                &err_channel, &err_ec, &err_tid, nullptr, nullptr});
         op.start();
         assert(err_channel == 2);
+        assert(err_ec == std::errc::operation_canceled);
         assert(err_tid == main_tid);
     }
 }
@@ -590,10 +692,19 @@ void verify() {
 } // namespace sec_4
 
 // ============================================================================
-// Section 5: Clearing the Way for Coroutine Executors in P4003R4
+// Section 5: Scoping P4003R4 Continuation Executors Alongside Fallible Schedulers
 // ============================================================================
 
 namespace sec_5 {
+
+inline int& active_tid() noexcept {
+    static int tid = 1;
+    return tid;
+}
+
+inline int current_tid() noexcept {
+    return active_tid();
+}
 
 class execution_context {};
 
@@ -629,7 +740,7 @@ public:
     }
 };
 
-// Verbatim code block from Section 5 of P4286R0:
+// Verbatim code block 1 from Section 5 of P4286R0:
 struct work_node {
     void (*resume)(work_node*) = nullptr;
     void (*destroy)(work_node*) = nullptr;
@@ -673,14 +784,15 @@ inline void work_item::reset() noexcept {
         n->destroy(n);
 }
 
-struct loop_context : execution_context {
+// Native unbounded intrusive home loop: post() is noexcept
+struct home_loop_context : execution_context {
     work_node* head = nullptr;
     work_node* tail = nullptr;
     bool in_thread = false;
-    bool reject_post = false;
+    int loop_tid = 1;
     std::size_t work_count = 0;
 
-    ~loop_context() {
+    ~home_loop_context() {
         while (head) {
             auto* n = std::exchange(head, head->next);
             n->destroy(n);
@@ -689,6 +801,7 @@ struct loop_context : execution_context {
 
     void run() noexcept {
         in_thread = true;
+        active_tid() = loop_tid;
         while (head) {
             auto* n = std::exchange(head, head->next);
             if (!head)
@@ -699,23 +812,21 @@ struct loop_context : execution_context {
     }
 
     struct executor_type {
-        loop_context* ctx;
+        home_loop_context* ctx;
 
         bool operator==(executor_type const&) const noexcept = default;
-        loop_context& context() const noexcept { return *ctx; }
+        home_loop_context& context() const noexcept { return *ctx; }
         void on_work_started() const noexcept { ++ctx->work_count; }
         void on_work_finished() const noexcept { --ctx->work_count; }
 
-        std::coroutine_handle<> dispatch(coro_chain&& c) const {
+        std::coroutine_handle<> dispatch(coro_chain&& c) const noexcept {
             if (ctx->in_thread)
                 return c.release_handle();
             post(std::move(c));
             return std::noop_coroutine();
         }
 
-        void post(work_item&& w) const {
-            if (ctx->reject_post)
-                throw std::runtime_error("queue rejected submission");
+        void post(work_item&& w) const noexcept {
             auto* n = w.release();
             n->next = nullptr;
             if (!ctx->tail)
@@ -728,7 +839,128 @@ struct loop_context : execution_context {
     executor_type get_executor() noexcept { return {this}; }
 };
 
-static_assert(Executor<loop_context::executor_type>);
+static_assert(Executor<home_loop_context::executor_type>);
+static_assert(noexcept(
+    std::declval<home_loop_context::executor_type const&>().post(
+        std::declval<work_item>())));
+
+// Potentially throwing bridge/sync adapter satisfying the same Executor concept
+struct bridge_context : execution_context {
+    home_loop_context* target = nullptr;
+    bool reject_post = false;
+
+    struct executor_type {
+        bridge_context* ctx;
+
+        bool operator==(executor_type const&) const noexcept = default;
+        bridge_context& context() const noexcept { return *ctx; }
+        void on_work_started() const noexcept {}
+        void on_work_finished() const noexcept {}
+
+        std::coroutine_handle<> dispatch(coro_chain&& c) const {
+            post(std::move(c));
+            return std::noop_coroutine();
+        }
+
+        void post(work_item&& w) const {
+            if (ctx->reject_post)
+                throw std::runtime_error("bridge rejected submission");
+            ctx->target->get_executor().post(std::move(w));
+        }
+    };
+
+    executor_type get_executor() noexcept { return {this}; }
+};
+
+static_assert(Executor<bridge_context::executor_type>);
+
+struct session_state {
+    int last_error_tid = 0;
+    int rows = 0;
+};
+
+struct task {
+    struct promise_type : work_node {
+        home_loop_context::executor_type home_ex{nullptr};
+        std::exception_ptr ep{};
+
+        promise_type() noexcept {
+            this->resume = [](work_node* p) {
+                auto* pr = static_cast<promise_type*>(p);
+                std::coroutine_handle<promise_type>::from_promise(*pr).resume();
+            };
+            this->destroy = [](work_node* p) {
+                auto* pr = static_cast<promise_type*>(p);
+                std::coroutine_handle<promise_type>::from_promise(*pr).destroy();
+            };
+        }
+
+        task get_return_object() noexcept {
+            return task{
+                std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { ep = std::current_exception(); }
+    };
+
+    std::coroutine_handle<promise_type> h{};
+
+    explicit task(std::coroutine_handle<promise_type> ch) noexcept : h(ch) {}
+    task(task&& o) noexcept : h(std::exchange(o.h, {})) {}
+    ~task() {
+        if (h)
+            h.destroy();
+    }
+};
+
+struct bounded_compute_pool {
+    bool reject = false;
+    int pool_tid = 3;
+
+    template<class Fn>
+    struct offload_awaiter {
+        bounded_compute_pool* pool;
+        Fn fn;
+        std::error_code ec{};
+        int result = 0;
+
+        bool await_ready() const noexcept { return false; }
+
+        void await_suspend(
+            std::coroutine_handle<task::promise_type> h) noexcept {
+            active_tid() = pool->pool_tid;
+            if (pool->reject) {
+                ec = std::make_error_code(
+                    std::errc::resource_unavailable_try_again);
+            } else {
+                result = fn();
+            }
+            auto& pr = h.promise();
+            pr.home_ex.post(coro_chain{&pr, h});
+        }
+
+        std::pair<std::error_code, int> await_resume() const noexcept {
+            return {ec, result};
+        }
+    };
+
+    template<class Fn>
+    offload_awaiter<Fn> submit(Fn fn) noexcept {
+        return {this, std::move(fn)};
+    }
+};
+
+// Verbatim code block 2 from Section 5 of P4286R0:
+task run_query(bounded_compute_pool& pool, session_state& state) {
+    auto [ec, rows] = co_await pool.submit([] { return 42; });
+    if (ec) {
+        state.last_error_tid = current_tid(); // runs on home strand
+        co_return;
+    }
+    state.rows = rows;
+}
 
 void verify() {
     struct counted_node : work_node {
@@ -744,15 +976,17 @@ void verify() {
         }
     };
 
-    // 1. Synchronous submission rejection throws and leaves w unmoved
+    // 1. Synchronous bridge rejection throws and leaves w unmoved
     counted_node n1;
     {
-        loop_context ctx;
-        ctx.reject_post = true;
+        home_loop_context home;
+        bridge_context bridge;
+        bridge.target = &home;
+        bridge.reject_post = true;
         work_item item{&n1};
         bool threw = false;
         try {
-            ctx.get_executor().post(std::move(item));
+            bridge.get_executor().post(std::move(item));
         } catch (std::runtime_error const&) {
             threw = true;
         }
@@ -761,10 +995,10 @@ void verify() {
     }
     assert(n1.resumed == 0 && n1.destroyed == 1);
 
-    // 2. Normal post + run() invokes resume() infallibly after acceptance
+    // 2. Native noexcept home loop post + run() invokes resume() infallibly
     counted_node n2;
     {
-        loop_context ctx;
+        home_loop_context ctx;
         ctx.get_executor().post(work_item{&n2});
         assert(n2.resumed == 0 && n2.destroyed == 0);
         ctx.run();
@@ -774,7 +1008,7 @@ void verify() {
     // 3. dispatch() returns handle inline on-context, defers via post off-context
     counted_node n3;
     {
-        loop_context ctx;
+        home_loop_context ctx;
         auto ex = ctx.get_executor();
         auto h_off = ex.dispatch(coro_chain{&n3, std::noop_coroutine()});
         assert(h_off == std::noop_coroutine());
@@ -783,19 +1017,64 @@ void verify() {
 
         ctx.in_thread = true;
         counted_node n4;
-        auto h_on = ex.dispatch(coro_chain{&n4, std::noop_coroutine()});
-        assert(h_on == std::noop_coroutine());
+        bounded_compute_pool dummy_pool{false, 3};
+        session_state dummy_state{};
+        task target = run_query(dummy_pool, dummy_state);
+        auto h_on = ex.dispatch(coro_chain{&n4, target.h});
+        assert(h_on == target.h);
+        assert(h_on != std::noop_coroutine());
         assert(n4.resumed == 0 && n4.destroyed == 0);
     }
 
     // 4. Context shutdown destroys unresumed queued items via work_node::destroy
     counted_node n5;
     {
-        loop_context ctx;
+        home_loop_context ctx;
         ctx.get_executor().post(work_item{&n5});
         assert(n5.destroyed == 0);
     }
     assert(n5.resumed == 0 && n5.destroyed == 1);
+
+    // 5. Hybrid offload: bounded_compute_pool success resumes on home strand
+    {
+        constexpr int strand_tid = 1;
+        home_loop_context home;
+        home.loop_tid = strand_tid;
+        bounded_compute_pool pool{false, 3};
+        session_state state{};
+
+        active_tid() = strand_tid;
+        task t = run_query(pool, state);
+        t.h.promise().home_ex = home.get_executor();
+        t.h.resume();
+        assert(active_tid() == 3); // pool ran on pool_tid and posted to home
+
+        home.run();
+        assert(state.rows == 42);
+        assert(state.last_error_tid == 0);
+        assert(!t.h.promise().ep);
+    }
+
+    // 6. Hybrid offload: bounded_compute_pool refusal delivers std::error_code
+    //    back onto the home strand via noexcept post -> if (ec) runs on strand
+    {
+        constexpr int strand_tid = 1;
+        home_loop_context home;
+        home.loop_tid = strand_tid;
+        bounded_compute_pool pool{true, 3};
+        session_state state{};
+
+        active_tid() = strand_tid;
+        task t = run_query(pool, state);
+        t.h.promise().home_ex = home.get_executor();
+        t.h.resume();
+        assert(active_tid() == 3); // pool refused on pool_tid and posted to home
+
+        home.run();
+        assert(state.rows == 0);
+        assert(state.last_error_tid == strand_tid);
+        assert(!t.h.promise().ep);
+    }
 }
 
 } // namespace sec_5
@@ -807,3 +1086,4 @@ int main() {
     std::puts("P4286R0 verification suite: ALL TESTS PASSED.");
     return 0;
 }
+
